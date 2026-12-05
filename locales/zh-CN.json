@@ -1,0 +1,5 @@
+{
+  "plugin.description": "将 Bazaar Compute Node 连接到旧版 Bazaar Compute 服务器。",
+  "options.server.description": "Bazaar Compute 服务器的基础 URL。",
+  "options.token.description": "服务器签发的节点认证令牌；也可通过 token_env 指定保存令牌的环境变量名。"
+}

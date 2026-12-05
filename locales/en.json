@@ -1,0 +1,5 @@
+{
+  "plugin.description": "Connects a Bazaar Compute Node to a legacy Bazaar Compute server.",
+  "options.server.description": "Base URL of the Bazaar Compute server.",
+  "options.token.description": "Computer authentication token issued by the server; token_env names an environment variable holding it instead."
+}
