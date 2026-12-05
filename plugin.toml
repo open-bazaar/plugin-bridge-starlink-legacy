@@ -1,0 +1,33 @@
+name = "starlink-legacy"
+version = "0.5.0-alpha.1"
+kind = "starlink"
+main = "main.lua"
+description = "Connects a Bazaar Compute Node to a legacy Bazaar Compute server."
+
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
+[permissions]
+network = ["*"]
+private_hosts = ["*"]
+env = ["token"]
+fs_read = ["$BCN_HOME/workspaces"]
+host_api = [
+  "agent-configuration.*",
+  "agent-activity.*",
+  "collaboration.*",
+  "conversation.*",
+  "plugins.providers",
+]
+
+[options.server]
+type = "string"
+description = "Base URL of the Bazaar Compute server."
+required = true
+
+[options.token]
+type = "string"
+description = "Computer authentication token issued by the server."
+required = true
+write_only = true
