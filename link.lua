@@ -84,7 +84,9 @@ function Link:send(request, method, path, limit_ms, query, body, parse)
 		url = url,
 		headers = body ~= nil and self.json_headers or self.auth_headers,
 		body = body,
-		timeout_ms = limit_ms,
+		connect_timeout_ms = REQUEST_MS,
+		read_timeout_ms = limit_ms,
+		timeout_ms = limit_ms + 2 * REQUEST_MS,
 	})
 	if self.stopping then
 		return nil, "stopped"
