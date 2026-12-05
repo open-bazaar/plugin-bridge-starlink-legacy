@@ -12,6 +12,8 @@ local READ_LIMIT <const> = 1024 * 1024
 local LIST_STAT_OPTS <const> = { stat = true }
 local READ_LIMIT_OPTS <const> = { max_bytes = READ_LIMIT + 1 }
 local PROVIDER_LABELS <const> = { "channel", "harness" }
+local EN_ARGS <const> = { "en" }
+local ZH_CN_ARGS <const> = { "zh-CN" }
 
 local PASSTHROUGH <const> = {
 	conversation = {
@@ -40,13 +42,8 @@ local PRESERVED_ERRORS <const> = {
 	PermissionError = true,
 	TimeoutError = true,
 	CancelledError = true,
-	ResultTooLarge = true,
-	FileNotFoundError = true,
-	IsADirectoryError = true,
-	NotADirectoryError = true,
 	ValueError = true,
 	TypeError = true,
-	KeyError = true,
 }
 
 local function is_null(v)
@@ -83,14 +80,18 @@ local function map_error_type(kind, message)
 end
 
 local function encode_args_kwargs(args, kwargs)
-	local args_json = (type(args) ~= "table" or next(args) == nil) and "[]" or bcn.json.encode(bcn.json.array(args))
-	local kwargs_json = (type(kwargs) ~= "table" or next(kwargs) == nil) and "{}" or bcn.json.encode(kwargs)
+	local args_json = (type(args) ~= "table" or next(args) == nil) and "" or bcn.json.encode(bcn.json.array(args))
+	local kwargs_json = (type(kwargs) ~= "table" or next(kwargs) == nil) and "" or bcn.json.encode(kwargs)
 	return args_json, kwargs_json
 end
 
-local function raw_ipc(service, method, args, kwargs, timeout_ms)
+local function raw_ipc(service, method, args, kwargs, deadline_ms)
+	local left_ms <const> = deadline_ms - bcn.monotonic_ms()
+	if left_ms <= 0 then
+		return encode_error("TimeoutError", "call timed out")
+	end
 	local args_json, kwargs_json = encode_args_kwargs(args, kwargs)
-	local ok, status, wire_or_err = pcall(bcn.call, ".ipc", "call", service, method, args_json, kwargs_json, timeout_ms)
+	local ok, status, wire_or_err = pcall(bcn.call, ".ipc", "call", service, method, args_json, kwargs_json, left_ms)
 	if not ok then
 		local kind = (type(status) == "table" and status.code == "GRANT_DENIED") and "PermissionError" or "RuntimeError"
 		return encode_error(kind, tostring(status))
@@ -101,8 +102,8 @@ local function raw_ipc(service, method, args, kwargs, timeout_ms)
 	return wire_or_err
 end
 
-local function call_ipc(service, method, args, kwargs, timeout_ms)
-	local wire <const> = raw_ipc(service, method, args, kwargs, timeout_ms)
+local function call_ipc(service, method, args, kwargs, deadline_ms)
+	local wire <const> = raw_ipc(service, method, args, kwargs, deadline_ms)
 	local ok, decoded = pcall(bcn.json.decode, wire)
 	if not ok or type(decoded) ~= "table" then
 		raise("RuntimeError", "malformed host ipc reply for " .. service .. "." .. method)
@@ -121,32 +122,36 @@ local function bind_args(spec, pos_args, kwargs)
 	if n_pos > n_params then
 		raise("ValueError", "too many positional arguments")
 	end
+	if type(kwargs) ~= "table" or next(kwargs) == nil then
+		if n_pos < required then
+			raise("ValueError", "missing required argument: " .. params[n_pos + 1])
+		end
+		return pos_args
+	end
 	local bound = table.create(n_params)
 	local present = table.create(n_params)
 	for i = 1, n_pos do
 		bound[i] = pos_args[i]
 		present[i] = true
 	end
-	if type(kwargs) == "table" and next(kwargs) ~= nil then
-		local index = spec.index
-		if index == nil then
-			index = {}
-			for i = 1, n_params do
-				index[params[i]] = i
-			end
-			spec.index = index
+	local index = spec.index
+	if index == nil then
+		index = {}
+		for i = 1, n_params do
+			index[params[i]] = i
 		end
-		for k, v in pairs(kwargs) do
-			local idx = index[k]
-			if idx == nil then
-				raise("ValueError", "unexpected keyword argument: " .. tostring(k))
-			end
-			if present[idx] then
-				raise("ValueError", "multiple values for argument: " .. tostring(k))
-			end
-			bound[idx] = v
-			present[idx] = true
+		spec.index = index
+	end
+	for k, v in pairs(kwargs) do
+		local idx = index[k]
+		if idx == nil then
+			raise("ValueError", "unexpected keyword argument: " .. tostring(k))
 		end
+		if present[idx] then
+			raise("ValueError", "multiple values for argument: " .. tostring(k))
+		end
+		bound[idx] = v
+		present[idx] = true
 	end
 	for i = 1, required do
 		if not present[i] then
@@ -282,12 +287,8 @@ local function translate_providers(label, incoming, current_items, secrets_by_ki
 		local secrets_map = secrets_by_kind and secrets_by_kind[kind] or nil
 		local item = {}
 		for k, v in pairs(raw) do
-			if k ~= "connection" then
-				if is_null(v) then
-					-- Explicit null clears writeOnly secrets and omits blank fields.
-				else
-					item[k] = v
-				end
+			if k ~= "connection" and not is_null(v) then
+				item[k] = v
 			end
 		end
 		if conn ~= nil and secrets_map ~= nil then
@@ -318,8 +319,6 @@ local function translate_agent_values(values, current, sets)
 		out.mode = current.mode
 		out.sandbox = current.sandbox
 		out.idle_timeout = current.idle_timeout
-		out.channel = type(current.channel) == "table" and bcn.json.array(current.channel) or bcn.json.array()
-		out.harness = type(current.harness) == "table" and bcn.json.array(current.harness) or bcn.json.array()
 	end
 	if not is_null(values.id) then
 		out.id = values.id
@@ -359,9 +358,13 @@ local function translate_agent_values(values, current, sets)
 	end
 	if values.channel ~= nil and values.channel ~= NULL then
 		out.channel = translate_providers("channel", values.channel, current and current.channel or nil, sets.channel)
+	elseif current ~= nil then
+		out.channel = type(current.channel) == "table" and bcn.json.array(current.channel) or bcn.json.array()
 	end
 	if values.harness ~= nil and values.harness ~= NULL then
 		out.harness = translate_providers("harness", values.harness, current and current.harness or nil, sets.harness)
+	elseif current ~= nil then
+		out.harness = type(current.harness) == "table" and bcn.json.array(current.harness) or bcn.json.array()
 	end
 	return out
 end
@@ -467,108 +470,100 @@ local function build_provider_schema(label, p_en, p_zh)
 	}
 end
 
+-- Hydrate missing nullable keys in place on the freshly decoded activity map.
 local function normalize_activity(raw)
 	if type(raw) ~= "table" then
 		return {}
 	end
-	local out = {}
-	for agent_id, snap in pairs(raw) do
+	for _, snap in pairs(raw) do
 		if type(snap) == "table" then
-			local u = type(snap.usage) == "table" and snap.usage or nil
-			local working = NULL
-			if type(snap.working) == "table" and type(snap.working.since_ms) == "number" then
-				working = {
-					since_ms = snap.working.since_ms,
-					conversation = type(snap.working.conversation) == "string" and snap.working.conversation or NULL,
-				}
+			if snap.state == nil then snap.state = "running" end
+			if snap.reason == nil then snap.reason = NULL end
+			if snap.event == nil then snap.event = NULL end
+			if snap.event_at_ms == nil then snap.event_at_ms = NULL end
+			if snap.started_at_ms == nil then snap.started_at_ms = NULL end
+			if snap.said_at_ms == nil then snap.said_at_ms = bcn.now() end
+
+			local u = snap.usage
+			if type(u) == "table" then
+				if u.input == nil then u.input = 0 end
+				if u.output == nil then u.output = 0 end
+				if u.cached == nil then u.cached = 0 end
+				if u.cost == nil then u.cost = NULL end
+			else
+				snap.usage = { input = 0, output = 0, cached = 0, cost = NULL }
 			end
-			local raw_channels = type(snap.channels) == "table" and snap.channels or nil
-			local ch_count <const> = raw_channels and #raw_channels or 0
-			local channels = table.create(ch_count)
-			for i = 1, ch_count do
-				local ch = raw_channels[i]
-				local identity = NULL
-				if type(ch.identity) == "table" and not is_null(ch.identity.id) then
-					identity = {
-						id = tostring(ch.identity.id),
-						name = type(ch.identity.name) == "string" and ch.identity.name or NULL,
-					}
+
+			local w = snap.working
+			if type(w) == "table" and w.since_ms ~= nil then
+				if w.conversation == nil then w.conversation = NULL end
+			else
+				snap.working = NULL
+			end
+
+			snap.turns = type(snap.turns) == "table" and bcn.json.array(snap.turns) or bcn.json.array()
+
+			local channels = snap.channels
+			if type(channels) == "table" then
+				for i = 1, #channels do
+					local ch = channels[i]
+					local id = ch.identity
+					if type(id) == "table" and not is_null(id.id) then
+						id.id = tostring(id.id)
+						if id.name == nil then id.name = NULL end
+					else
+						ch.identity = NULL
+					end
+					if ch.connected_at_ms == nil then ch.connected_at_ms = NULL end
+					if ch.received_at_ms == nil then ch.received_at_ms = NULL end
+					if ch.failures == nil then ch.failures = 0 end
+					if ch.error == nil then ch.error = NULL end
 				end
-				channels[i] = {
-					kind = ch.kind,
-					connection = ch.connection,
-					state = ch.state,
-					identity = identity,
-					connected_at_ms = type(ch.connected_at_ms) == "number" and ch.connected_at_ms or NULL,
-					received_at_ms = type(ch.received_at_ms) == "number" and ch.received_at_ms or NULL,
-					failures = type(ch.failures) == "number" and ch.failures or 0,
-					error = type(ch.error) == "string" and ch.error or NULL,
-				}
+				bcn.json.array(channels)
+			else
+				snap.channels = bcn.json.array()
 			end
-			local raw_runtimes = type(snap.runtimes) == "table" and snap.runtimes or nil
-			local rt_count <const> = raw_runtimes and #raw_runtimes or 0
-			local runtimes = table.create(rt_count)
-			for i = 1, rt_count do
-				local rt = raw_runtimes[i]
-				local quota = NULL
-				if type(rt.quota) == "table" then
+
+			local runtimes = snap.runtimes
+			if type(runtimes) == "table" then
+				for i = 1, #runtimes do
+					local rt = runtimes[i]
+					rt.in_use = rt.in_use == true
+					if rt.banned_until_ms == nil then rt.banned_until_ms = NULL end
 					local q = rt.quota
-					local wins = type(q.windows) == "table" and bcn.json.array(q.windows) or bcn.json.array()
-					quota = {
-						observed_at_ms = q.observed_at_ms,
-						windows = wins,
-					}
+					if type(q) == "table" then
+						q.windows = type(q.windows) == "table" and bcn.json.array(q.windows) or bcn.json.array()
+					else
+						rt.quota = NULL
+					end
 				end
-				runtimes[i] = {
-					kind = rt.kind,
-					connection = rt.connection,
-					state = rt.state,
-					in_use = rt.in_use == true,
-					banned_until_ms = type(rt.banned_until_ms) == "number" and rt.banned_until_ms or NULL,
-					quota = quota,
-				}
+				bcn.json.array(runtimes)
+			else
+				snap.runtimes = bcn.json.array()
 			end
-			out[agent_id] = {
-				state = type(snap.state) == "string" and snap.state or "running",
-				reason = type(snap.reason) == "string" and snap.reason or NULL,
-				usage = {
-					input = u and type(u.input) == "number" and u.input or 0,
-					output = u and type(u.output) == "number" and u.output or 0,
-					cached = u and type(u.cached) == "number" and u.cached or 0,
-					cost = u and type(u.cost) == "number" and u.cost or NULL,
-				},
-				event = type(snap.event) == "string" and snap.event or NULL,
-				event_at_ms = type(snap.event_at_ms) == "number" and snap.event_at_ms or NULL,
-				started_at_ms = type(snap.started_at_ms) == "number" and snap.started_at_ms or NULL,
-				working = working,
-				turns = type(snap.turns) == "table" and bcn.json.array(snap.turns) or bcn.json.array(),
-				said_at_ms = type(snap.said_at_ms) == "number" and snap.said_at_ms or bcn.now(),
-				channels = bcn.json.array(channels),
-				runtimes = bcn.json.array(runtimes),
-			}
 		end
 	end
-	return out
+	return raw
 end
 
 local function raise_fs_error(err)
 	local msg <const> = tostring(err)
 	local code = type(err) == "table" and err.code or nil
-	if code == "GRANT_DENIED" then
-		raise("PermissionError", msg)
-	end
-	local lower <const> = msg:lower()
-	if lower:find("no such file", 1, true) ~= nil
-		or lower:find("cannot find the file", 1, true) ~= nil
-		or lower:find("cannot find the path", 1, true) ~= nil
-		or lower:find("not exist", 1, true) ~= nil then
+	if code == "not_found" then
 		raise("FileNotFoundError", msg)
-	end
-	if lower:find("not a directory", 1, true) ~= nil then
-		raise("NotADirectoryError", msg)
-	end
-	if lower:find("is a directory", 1, true) ~= nil then
-		raise("IsADirectoryError", msg)
+	elseif code == "grant_denied" or code == "permission_denied" then
+		raise("PermissionError", msg)
+	elseif code == "timeout" then
+		raise("TimeoutError", msg)
+	elseif code == "invalid_argument" then
+		raise("ValueError", msg)
+	elseif code == "io_failed" then
+		local lower <const> = msg:lower()
+		if lower:find("not a directory", 1, true) ~= nil then
+			raise("NotADirectoryError", msg)
+		elseif lower:find("is a directory", 1, true) ~= nil then
+			raise("IsADirectoryError", msg)
+		end
 	end
 	raise("OSError", msg)
 end
@@ -651,8 +646,8 @@ local function compare_dir_entries(a, b)
 	return a.name < b.name
 end
 
-local function agent_workspace_root(agent_id, timeout_ms)
-	local agents <const> = call_ipc("agent-configuration", "list", nil, nil, timeout_ms)
+local function agent_workspace_root(agent_id, deadline_ms)
+	local agents <const> = call_ipc("agent-configuration", "list", nil, nil, deadline_ms)
 	local selected <const> = select_agent(agents, agent_id)
 	if type(selected.workspace) ~= "string" or selected.workspace == "" then
 		raise("ValueError", "workspace is unavailable for agent: " .. tostring(selected.id))
@@ -665,8 +660,8 @@ local HANDLERS <const> = {
 		agents = {
 			params = {},
 			required = 0,
-			fn = function(_, timeout_ms)
-				local raw <const> = call_ipc("agent-activity", "agents", nil, nil, timeout_ms)
+			fn = function(_, deadline_ms)
+				local raw <const> = call_ipc("agent-activity", "agents", nil, nil, deadline_ms)
 				return normalize_activity(raw)
 			end,
 		},
@@ -675,12 +670,18 @@ local HANDLERS <const> = {
 		list = {
 			params = {},
 			required = 0,
-			fn = function(_, timeout_ms)
-				local agents <const> = call_ipc("agent-configuration", "list", nil, nil, timeout_ms)
-				local rev <const> = call_ipc("agent-configuration", "revision", nil, nil, timeout_ms)
-				local providers <const> = call_ipc("plugins", "providers", nil, nil, timeout_ms)
-				local sets <const> = secret_sets(providers)
+			fn = function(_, deadline_ms)
+				local agents <const> = call_ipc("agent-configuration", "list", nil, nil, deadline_ms)
+				local rev <const> = call_ipc("agent-configuration", "revision", nil, nil, deadline_ms)
 				local n <const> = type(agents) == "table" and #agents or 0
+				if n == 0 then
+					return {
+						revision = (type(rev) == "string" and rev ~= "") and rev or NULL,
+						agents = bcn.json.array(),
+					}
+				end
+				local providers <const> = call_ipc("plugins", "providers", EN_ARGS, nil, deadline_ms)
+				local sets <const> = secret_sets(providers)
 				local views = table.create(n)
 				for i = 1, n do
 					views[i] = to_agent_view(agents[i], sets)
@@ -694,9 +695,9 @@ local HANDLERS <const> = {
 		providers = {
 			params = {},
 			required = 0,
-			fn = function(_, timeout_ms)
-				local en_data <const> = call_ipc("plugins", "providers", { "en" }, nil, timeout_ms)
-				local zh_data <const> = call_ipc("plugins", "providers", { "zh-CN" }, nil, timeout_ms)
+			fn = function(_, deadline_ms)
+				local en_data <const> = call_ipc("plugins", "providers", EN_ARGS, nil, deadline_ms)
+				local zh_data <const> = call_ipc("plugins", "providers", ZH_CN_ARGS, nil, deadline_ms)
 				local result = {}
 				for l = 1, #PROVIDER_LABELS do
 					local label <const> = PROVIDER_LABELS[l]
@@ -728,24 +729,24 @@ local HANDLERS <const> = {
 		add = {
 			params = { "values" },
 			required = 1,
-			fn = function(bound, timeout_ms)
-				local providers <const> = call_ipc("plugins", "providers", nil, nil, timeout_ms)
+			fn = function(bound, deadline_ms)
+				local providers <const> = call_ipc("plugins", "providers", EN_ARGS, nil, deadline_ms)
 				local sets <const> = secret_sets(providers)
 				local translated <const> = translate_agent_values(bound[1], nil, sets)
-				local saved <const> = call_ipc("agent-configuration", "add", { translated }, nil, timeout_ms)
+				local saved <const> = call_ipc("agent-configuration", "add", { translated }, nil, deadline_ms)
 				return to_agent_view(saved, sets)
 			end,
 		},
 		edit = {
 			params = { "selector", "values", "expected_revision" },
 			required = 2,
-			fn = function(bound, timeout_ms)
+			fn = function(bound, deadline_ms)
 				local selector <const> = bound[1]
 				local values <const> = bound[2]
 				local expected_rev <const> = bound[3]
-				local agents <const> = call_ipc("agent-configuration", "list", nil, nil, timeout_ms)
+				local agents <const> = call_ipc("agent-configuration", "list", nil, nil, deadline_ms)
 				local current <const> = select_agent(agents, selector)
-				local providers <const> = call_ipc("plugins", "providers", nil, nil, timeout_ms)
+				local providers <const> = call_ipc("plugins", "providers", EN_ARGS, nil, deadline_ms)
 				local sets <const> = secret_sets(providers)
 				local translated <const> = translate_agent_values(values, current, sets)
 				local args
@@ -754,31 +755,31 @@ local HANDLERS <const> = {
 				else
 					args = { selector, translated, expected_rev }
 				end
-				local saved <const> = call_ipc("agent-configuration", "edit", args, nil, timeout_ms)
+				local saved <const> = call_ipc("agent-configuration", "edit", args, nil, deadline_ms)
 				return to_agent_view(saved, sets)
 			end,
 		},
 		remove = {
 			params = { "selector" },
 			required = 1,
-			fn = function(bound, timeout_ms)
-				local providers <const> = call_ipc("plugins", "providers", nil, nil, timeout_ms)
+			fn = function(bound, deadline_ms)
+				local providers <const> = call_ipc("plugins", "providers", EN_ARGS, nil, deadline_ms)
 				local sets <const> = secret_sets(providers)
-				local removed <const> = call_ipc("agent-configuration", "remove", { bound[1] }, nil, timeout_ms)
+				local removed <const> = call_ipc("agent-configuration", "remove", { bound[1] }, nil, deadline_ms)
 				return to_agent_view(removed, sets)
 			end,
 		},
 		workspace = {
 			params = { "agent_id", "path", "offset" },
 			required = 1,
-			fn = function(bound, timeout_ms)
+			fn = function(bound, deadline_ms)
 				local agent_id <const> = bound[1]
 				local raw_path <const> = is_null(bound[2]) and "" or bound[2]
 				local offset = is_null(bound[3]) and 0 or bound[3]
 				if type(offset) ~= "number" or offset < 0 or offset ~= math.floor(offset) then
 					raise("ValueError", "offset must be a non-negative integer")
 				end
-				local root <const> = agent_workspace_root(agent_id, timeout_ms)
+				local root <const> = agent_workspace_root(agent_id, deadline_ms)
 				local target, norm, entry = resolve_workspace_path(root, raw_path)
 				if entry ~= nil and not entry.dir then
 					raise("NotADirectoryError", "not a directory: " .. raw_path)
@@ -812,10 +813,10 @@ local HANDLERS <const> = {
 		read = {
 			params = { "agent_id", "path" },
 			required = 2,
-			fn = function(bound, timeout_ms)
+			fn = function(bound, deadline_ms)
 				local agent_id <const> = bound[1]
 				local raw_path <const> = bound[2]
-				local root <const> = agent_workspace_root(agent_id, timeout_ms)
+				local root <const> = agent_workspace_root(agent_id, deadline_ms)
 				local target, norm, entry = resolve_workspace_path(root, raw_path)
 				if entry == nil or entry.dir then
 					raise("IsADirectoryError", "path is a directory: " .. tostring(raw_path))
@@ -841,12 +842,12 @@ local HANDLERS <const> = {
 	},
 }
 
-local function run_handler(spec, args, kwargs, timeout_ms)
+local function run_handler(spec, args, kwargs, deadline_ms)
 	local bound <const> = bind_args(spec, args, kwargs)
-	return spec.fn(bound, timeout_ms)
+	return spec.fn(bound, deadline_ms)
 end
 
-function adapter.dispatch(req, timeout_ms)
+function adapter.dispatch(req, deadline_ms)
 	if type(req) ~= "table" or type(req.service) ~= "string" or type(req.method) ~= "string" then
 		return encode_error("ValueError", "malformed call request")
 	end
@@ -854,14 +855,14 @@ function adapter.dispatch(req, timeout_ms)
 	local method <const> = req.method
 	local pass_svc <const> = PASSTHROUGH[service]
 	if pass_svc ~= nil and pass_svc[method] then
-		return raw_ipc(service, method, req.args, req.kwargs, timeout_ms)
+		return raw_ipc(service, method, req.args, req.kwargs, deadline_ms)
 	end
 	local svc <const> = HANDLERS[service]
 	local spec <const> = svc and svc[method] or nil
 	if spec == nil then
 		return encode_error("LookupError", "unknown remote " .. service .. "." .. method)
 	end
-	local ok, out = pcall(run_handler, spec, req.args, req.kwargs, timeout_ms)
+	local ok, out = pcall(run_handler, spec, req.args, req.kwargs, deadline_ms)
 	if not ok then
 		if type(out) == "table" and type(out.type) == "string" then
 			return encode_error(out.type, tostring(out.message or ""))

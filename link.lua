@@ -36,23 +36,12 @@ function link.new(base, token)
 end
 
 function Link:wake_waiters()
-	local entry = next(self.waiters)
-	while entry ~= nil do
-		local next_entry = next(self.waiters, entry)
-		self.waiters[entry] = nil
-		if not entry.done then
-			entry.done = true
-			local h = entry.handle
-			if h ~= nil then
-				entry.handle = nil
-				h()
-			end
-			if entry.waiting then
-				entry.waiting = false
-				bcn.wakeup(entry.co)
-			end
-		end
-		entry = next_entry
+	local token = next(self.waiters)
+	while token ~= nil do
+		local next_token = next(self.waiters, token)
+		self.waiters[token] = nil
+		bcn.wakeup(token)
+		token = next_token
 	end
 end
 
@@ -79,7 +68,7 @@ end
 -- before resetting backoff or publishing recovery. Returns:
 --   (value, nil)             on 2xx success
 --   (nil, "rejected")        on HTTP 401
---   (nil, "unprocessable")   on HTTP 422 (caller handles poison payload)
+--   (nil, "unprocessable")   on HTTP 422 for report/announce (caller handles poison payload)
 --   (nil, "stopped")         while stopping
 --   (nil, nil)               after noting a transient transport/HTTP/decode failure
 function Link:send(request, method, path, limit_ms, query, body, parse)
@@ -145,38 +134,10 @@ function Link:back_off()
 	if self.through then
 		return
 	end
-	local co <const> = coroutine.running()
-	local entry = { co = co, waiting = false, done = false }
-	local ok, handle = pcall(bcn.timeout, delay, function()
-		self.waiters[entry] = nil
-		entry.handle = nil
-		if not entry.done then
-			entry.done = true
-			if entry.waiting then
-				entry.waiting = false
-				bcn.wakeup(co)
-			end
-		end
-	end)
-	if not ok then
-		return
-	end
-	if entry.done or self.stopping or self.through then
-		entry.done = true
-		handle()
-		return
-	end
-	entry.handle = handle
-	entry.waiting = true
-	self.waiters[entry] = true
-	bcn.wait(co)
-	self.waiters[entry] = nil
-	entry.waiting = false
-	if entry.handle ~= nil then
-		local h = entry.handle
-		entry.handle = nil
-		h()
-	end
+	local token <const> = {}
+	self.waiters[token] = true
+	bcn.sleep(delay, token)
+	self.waiters[token] = nil
 end
 
 return link

@@ -25,7 +25,8 @@ end
 
 local function answer_call(self, call)
 	local taken_ms <const> = bcn.monotonic_ms()
-	local body = adapter.dispatch(call.request, ANSWER_MS)
+	local deadline_ms <const> = taken_ms + ANSWER_MS
+	local body = adapter.dispatch(call.request, deadline_ms)
 	if self.link.stopping then
 		return
 	end
@@ -33,7 +34,7 @@ local function answer_call(self, call)
 		body = adapter.encode_error("ResultTooLarge", string.format("the answer is %d bytes, more than the server takes", #body))
 	end
 	local path <const> = "announce/" .. tostring(call.number)
-	while not self.link.stopping and (bcn.monotonic_ms() - taken_ms) < ANSWER_MS do
+	while not self.link.stopping and bcn.monotonic_ms() < deadline_ms do
 		local announced, err = self.link:send("announce", "PUT", path, link.REQUEST_MS, nil, body)
 		if err == "rejected" then
 			self.on_rejected()

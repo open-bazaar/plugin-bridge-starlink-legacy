@@ -924,6 +924,22 @@ async def test_agents_config_providers_activity_workspace_and_skills(tmp_path: P
                     break
                 await asyncio.sleep(0.1)
             assert "kana-legacy" in rendered
+            agent_ref_match = re.search(r'href="/ui/agents/(\d+)"', rendered)
+            assert agent_ref_match is not None, rendered[:1000]
+            agent_ref = agent_ref_match.group(1)
+
+            # Missing physical workspace directory returns FileNotFoundError via err.code == "not_found"
+            # and /ui/agents/<ref>?tab=workspace renders HTTP 200 empty state cleanly.
+            ws = running.home / "workspaces" / created.id
+            if ws.exists():
+                shutil.rmtree(ws)
+            missing_ws = await call_node(
+                served, boss, ref, "agent-configuration", "workspace", [created.id, "", 0]
+            )
+            assert missing_ws.status_code == 502
+            assert missing_ws.json()["failed"] == "FileNotFoundError"
+            ui_ws_empty = await boss.get(f"{served.url}/ui/agents/{agent_ref}?tab=workspace")
+            assert ui_ws_empty.status_code == 200, ui_ws_empty.text[:500]
 
             # 7. agent-configuration.edit: stale expected_revision -> ConfigConflict
             stale_res = await call_node(

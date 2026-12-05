@@ -9,27 +9,6 @@ local active_link
 local active_reports
 local rejected = false
 
-local function is_space(b)
-	return b == 32 or b == 9 or b == 10 or b == 13
-end
-
-local function trim_space(s)
-	local i, j = 1, #s
-	while i <= j and is_space(string.byte(s, i)) do
-		i = i + 1
-	end
-	while j >= i and is_space(string.byte(s, j)) do
-		j = j - 1
-	end
-	if i > j then
-		return ""
-	end
-	if i == 1 and j == #s then
-		return s
-	end
-	return string.sub(s, i, j)
-end
-
 local function trim_trailing_slashes(s)
 	local j = #s
 	while j > 0 and string.byte(s, j) == 47 do
@@ -45,10 +24,11 @@ local function validate_server(raw)
 	if type(raw) ~= "string" then
 		bcn.error("INVALID_CONFIG", "starlink server URL is required")
 	end
-	local trimmed <const> = trim_trailing_slashes(trim_space(raw))
-	local is_http <const> = string.find(trimmed, "http://", 1, true) == 1 and #trimmed > 7
-	local is_https <const> = string.find(trimmed, "https://", 1, true) == 1 and #trimmed > 8
-	if not is_http and not is_https then
+	local trimmed <const> = trim_trailing_slashes(bcn.text.trim(raw))
+	local ok, parsed = pcall(bcn.url.parse, trimmed)
+	if not ok or type(parsed) ~= "table"
+		or (parsed.scheme ~= "http" and parsed.scheme ~= "https")
+		or parsed.host == "" then
 		bcn.error("INVALID_CONFIG", "starlink server must be an http:// or https:// URL")
 	end
 	return trimmed
@@ -58,7 +38,7 @@ local function validate_token(raw)
 	if type(raw) ~= "string" then
 		bcn.error("INVALID_CONFIG", "starlink credential is missing: configure token or token_env")
 	end
-	local trimmed <const> = trim_space(raw)
+	local trimmed <const> = bcn.text.trim(raw)
 	if trimmed == "" then
 		bcn.error("INVALID_CONFIG", "starlink credential is missing: configure token or token_env")
 	end

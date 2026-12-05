@@ -1,7 +1,7 @@
 -- Audit event queue and batch reporter for a legacy Bazaar Compute server:
--- normalizes strict AuditInfo/AuditFailure/AuditContext fields, adapts renamed
--- events and timestamps, protects content deltas from omission crashes, and
--- isolates HTTP 422 poison-pill records without wedging the queue.
+-- normalizes strict AuditInfo/AuditFailure/AuditContext fields in place, adapts
+-- renamed events and timestamps, protects content deltas from omission crashes,
+-- and isolates HTTP 422 poison-pill records without wedging the queue.
 local bcn <const> = require "bcn"
 local link <const> = require "link"
 
@@ -11,19 +11,34 @@ local NULL <const> = bcn.json.null
 local BATCH_BYTES <const> = 512 * 1024
 local UNIX_MS_FLOOR <const> = 1000000000000
 
-local CONTEXT_FIELDS <const> = {
-	"channel",
-	"connection",
-	"harness",
-	"target_kind",
-	"thread_id",
-	"message_id",
-	"sender_id",
-	"session_id",
-	"turn_id",
-	"call_id",
-	"provider_session_id",
-	"provider_turn_id",
+local TOP_ALLOWED <const> = {
+	id = true,
+	run_id = true,
+	sequence = true,
+	event_name = true,
+	occurred_at_ms = true,
+	observed_at_ms = true,
+	monotonic_ns = true,
+	context = true,
+	payload = true,
+	level = true,
+	error = true,
+}
+
+local CONTEXT_ALLOWED <const> = {
+	agent_id = true,
+	channel = true,
+	connection = true,
+	harness = true,
+	target_kind = true,
+	thread_id = true,
+	message_id = true,
+	sender_id = true,
+	session_id = true,
+	turn_id = true,
+	call_id = true,
+	provider_session_id = true,
+	provider_turn_id = true,
 }
 
 local VALID_DELTA_KINDS <const> = {
@@ -84,52 +99,57 @@ function Reports:stop()
 	end
 end
 
-local function adapt_context(raw_ctx)
-	local out = {
-		agent_id = (type(raw_ctx) == "table" and type(raw_ctx.agent_id) == "string") and raw_ctx.agent_id or "",
-	}
-	if type(raw_ctx) == "table" then
-		for i = 1, #CONTEXT_FIELDS do
-			local field <const> = CONTEXT_FIELDS[i]
-			local val = raw_ctx[field]
-			if type(val) == "string" then
-				out[field] = val
-			end
-		end
-	end
-	return out
-end
-
-local function adapt_event(ev, run_id, sequence)
+-- Normalize freshly decoded audit record and its context in place to avoid
+-- per-event table allocations on high-frequency streams.
+local function adapt_event_in_place(ev, run_id, sequence)
 	local event_name = ev.event_name
-	if type(ev.id) ~= "string"
-		or type(event_name) ~= "string"
-		or type(ev.occurred_at_ms) ~= "number"
-		or type(ev.observed_at_ms) ~= "number"
-		or type(ev.monotonic_ns) ~= "number" then
+	if type(event_name) ~= "string" then
 		return nil
 	end
-	local ctx = adapt_context(ev.context)
+	for k in pairs(ev) do
+		if not TOP_ALLOWED[k] then
+			ev[k] = nil
+		end
+	end
+	ev.run_id = run_id
+	ev.sequence = sequence
+
+	local ctx = ev.context
+	if type(ctx) == "table" then
+		for k, v in pairs(ctx) do
+			if not CONTEXT_ALLOWED[k] or type(v) ~= "string" then
+				ctx[k] = nil
+			end
+		end
+		if ctx.agent_id == nil then
+			ctx.agent_id = ""
+		end
+	else
+		ctx = { agent_id = "" }
+		ev.context = ctx
+	end
+
 	local payload = ev.payload
 	if payload == nil then
 		payload = NULL
+		ev.payload = payload
 	end
 
 	local rename <const> = COMPACTION_RENAMES[event_name]
 	if rename ~= nil then
-		event_name = rename.event_name
+		ev.event_name = rename.event_name
 		if type(payload) == "table" and type(payload.payload) == "table" then
 			payload.payload.type = rename.payload_type
 		end
 	elseif event_name == "harness.pool.banned" then
 		if type(payload) ~= "table" then
-			payload = {}
+			ev.payload = {}
 		elseif type(payload.ban_until_ms) == "number" and payload.ban_until_ms < UNIX_MS_FLOOR then
 			payload.ban_until_ms = math.floor(bcn.now() + (payload.ban_until_ms - bcn.monotonic_ms()))
 		end
 	elseif event_name == "channel.connection.connected" or event_name == "channel.connection.failed" then
 		if type(payload) ~= "table" then
-			payload = {}
+			ev.payload = {}
 		end
 	elseif event_name == "harness.content.delta" then
 		if ctx.turn_id ~= nil then
@@ -166,27 +186,18 @@ local function adapt_event(ev, run_id, sequence)
 		end
 	end
 
-	local out = {
-		id = ev.id,
-		run_id = run_id,
-		sequence = sequence,
-		event_name = event_name,
-		occurred_at_ms = ev.occurred_at_ms,
-		observed_at_ms = ev.observed_at_ms,
-		monotonic_ns = ev.monotonic_ns,
-		context = ctx,
-		payload = payload,
-	}
-	if ev.level == "error" and type(ev.error) == "table" and type(ev.error.kind) == "string" and ev.error.kind ~= "" then
-		out.level = "error"
-		out.error = {
-			kind = ev.error.kind,
-			message = type(ev.error.message) == "string" and ev.error.message or nil,
-		}
+	local err_obj = ev.error
+	if ev.level == "error" and type(err_obj) == "table" and type(err_obj.kind) == "string" and err_obj.kind ~= "" then
+		for k, v in pairs(err_obj) do
+			if k ~= "kind" and (k ~= "message" or type(v) ~= "string") then
+				err_obj[k] = nil
+			end
+		end
 	else
-		out.level = "info"
+		ev.level = "info"
+		ev.error = nil
 	end
-	return out
+	return ev
 end
 
 function Reports:put(run_id, sequence, json_line)
@@ -197,7 +208,7 @@ function Reports:put(run_id, sequence, json_line)
 	if not ok_dec or type(decoded) ~= "table" then
 		return
 	end
-	local ev = adapt_event(decoded, run_id, sequence)
+	local ev = adapt_event_in_place(decoded, run_id, sequence)
 	if ev == nil then
 		return
 	end
