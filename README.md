@@ -10,10 +10,10 @@ bcn plugin install open-bazaar/plugin-bridge-starlink-legacy
 
 ## Configure
 
-Add a `[starlink]` section to your node's `config.toml`:
+Add a `[[starlink]]` entry to your node's `config.toml`:
 
 ```toml
-[starlink]
+[[starlink]]
 kind = "starlink-legacy"
 server = "https://your-bazaar-server.example.com"
 token_env = "STARLINK_TOKEN"

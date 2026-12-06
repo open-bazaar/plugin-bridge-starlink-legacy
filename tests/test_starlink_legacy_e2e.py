@@ -571,6 +571,7 @@ def reported_requests(served: Served, name: str) -> list[Any]:
 @dataclass
 class RunningNode:
     home: Path
+    data_dir: Path
     proc: subprocess.Popen[str]
     log_path: Path
 
@@ -590,6 +591,8 @@ async def bcn_node(
     bcn_bin = resolve_bcn_bin()
     with tempfile.TemporaryDirectory(prefix="bcn-") as home_dir:
         home = Path(home_dir)
+        data_dir = home / ".bcn"
+        data_dir.mkdir(parents=True, exist_ok=True)
         zip_path = package_starlink_plugin(tmp_path / f"starlink-legacy-{time.time_ns()}.zip")
         for pkg in [zip_path, *(extra_plugins or [])]:
             install = subprocess.run(
@@ -606,14 +609,14 @@ async def bcn_node(
             "[logging]",
             'level = "info"',
             "",
-            "[starlink]",
+            "[[starlink]]",
             'kind = "starlink-legacy"',
         ]
         for k, v in starlink_cfg.items():
             lines.append(f"{k} = {json.dumps(v)}")
         if extra_config:
             lines.extend(["", extra_config.strip()])
-        (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (data_dir / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         proc_env = os.environ.copy()
         if env:
@@ -627,12 +630,12 @@ async def bcn_node(
             stderr=subprocess.STDOUT,
             text=True,
         )
-        running = RunningNode(home=home, proc=proc, log_path=log_path)
+        running = RunningNode(home=home, data_dir=data_dir, proc=proc, log_path=log_path)
         try:
             deadline = time.monotonic() + 30
             while True:
                 assert proc.poll() is None, f"bcn exited early:\n{running.log_text()}"
-                sock_ready = sys.platform == "win32" or (home / "bcn.sock").exists()
+                sock_ready = sys.platform == "win32" or (data_dir / "bcn.sock").exists()
                 if sock_ready:
                     probe = subprocess.run(
                         [bcn_bin, "--home", str(home), "agent", "list"],
@@ -930,7 +933,7 @@ async def test_agents_config_providers_activity_workspace_and_skills(tmp_path: P
 
             # Missing physical workspace directory returns FileNotFoundError via err.code == "not_found"
             # and /ui/agents/<ref>?tab=workspace renders HTTP 200 empty state cleanly.
-            ws = running.home / "workspaces" / created.id
+            ws = running.data_dir / "workspaces" / created.id
             if ws.exists():
                 shutil.rmtree(ws)
             missing_ws = await call_node(
@@ -1038,7 +1041,7 @@ async def test_agents_config_providers_activity_workspace_and_skills(tmp_path: P
             assert env_view.harness[0].secrets == ("api_key",)
 
             # 8. Workspace directory listing (sorting, pagination, symlink skipping) & file read
-            ws = running.home / "workspaces" / created.id
+            ws = running.data_dir / "workspaces" / created.id
             ws.mkdir(parents=True, exist_ok=True)
             (ws / "alpha-dir").mkdir(exist_ok=True)
             (ws / "alpha-dir" / "nested.txt").write_text("nested hello\n", encoding="utf-8")
@@ -1048,7 +1051,7 @@ async def test_agents_config_providers_activity_workspace_and_skills(tmp_path: P
             for idx in range(52):
                 (ws / f"item-{idx:02d}.txt").write_text(f"item {idx}", encoding="utf-8")
             os.symlink(ws / "notes.md", ws / "link-internal.md")
-            os.symlink(running.home / "config.toml", ws / "link-escape.toml")
+            os.symlink(running.data_dir / "config.toml", ws / "link-escape.toml")
             os.symlink(ws / "does-not-exist", ws / "link-broken")
 
             page0_res = await call_node(served, boss, ref, "agent-configuration", "workspace", [created.id, "", 0])
@@ -1168,7 +1171,7 @@ model = "model-one"
             extra_plugins=[chan_zip, harness_zip],
             extra_config=agent_cfg,
         ) as running:
-            seeded = seed_conversation_data(running.home, agent_id)
+            seeded = seed_conversation_data(running.data_dir, agent_id)
 
             # 1. All 7 conversation.* endpoints validated by real legacy conversation models
             approved_page = Page.model_validate(

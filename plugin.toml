@@ -12,7 +12,7 @@ zh-CN = "locales/zh-CN.json"
 network = ["*"]
 private_hosts = ["*"]
 env = ["token"]
-fs_read = ["$BCN_HOME/workspaces"]
+fs_read = ["$BCN_HOME/.bcn/workspaces"]
 host_api = [
   "agent-configuration.*",
   "agent-activity.*",
