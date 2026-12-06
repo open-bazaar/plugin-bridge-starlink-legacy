@@ -1,5 +1,5 @@
 name = "starlink-legacy"
-version = "0.5.0-alpha.2"
+version = "0.5.0-alpha.3"
 kind = "starlink"
 main = "main.lua"
 description = "Connects a Bazaar Compute Node to a legacy Bazaar Compute server."
