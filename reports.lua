@@ -204,6 +204,11 @@ function Reports:put(run_id, sequence, json_line)
 	if self.link.stopping or type(run_id) ~= "string" or type(sequence) ~= "number" or type(json_line) ~= "string" then
 		return
 	end
+	-- a full queue drops the record anyway; skip decoding and re-encoding it first
+	if self.bytes >= BATCH_BYTES then
+		self.dropped = self.dropped + 1
+		return
+	end
 	local ok_dec, decoded = pcall(bcn.json.decode, json_line)
 	if not ok_dec or type(decoded) ~= "table" then
 		return
